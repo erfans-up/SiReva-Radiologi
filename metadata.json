@@ -1,0 +1,6 @@
+{
+  "name": "SiReva Radiologi — Review Otomatis Proposal & Skripsi",
+  "description": "Sistem Review Otomatis Proposal & Skripsi Program Studi Teknologi Radiologi Pencitraan Program Sarjana Terapan, Poltekkes Kemenkes Semarang (Pedoman TA 2026/2027).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
