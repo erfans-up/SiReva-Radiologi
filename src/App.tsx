@@ -6,15 +6,21 @@ import {
   Download,
   FileText,
   Loader2,
+  Settings,
   Upload,
 } from 'lucide-react';
 import { extractDocxData, injectCommentsIntoDocx } from './lib/docxProcessor';
+import {
+  resolveEffectiveApiKey,
+  runClientSideGeminiReview,
+} from './lib/geminiReviewer';
 import {
   buildParagraphPageMap,
   normalizePageReferences,
   resolveFindingPageNumber,
 } from './lib/pageReferenceHelper';
 import { generateSampleProposalDocx } from './lib/sampleDocx';
+import { ApiKeyModal } from './components/ApiKeyModal';
 import {
   GuidelinesDrawer,
   type GuidelinesDrawerMode,
@@ -166,8 +172,16 @@ export default function App() {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMode, setDrawerMode] = useState<GuidelinesDrawerMode>('download');
+  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [apiKeySource, setApiKeySource] = useState<'localStorage' | 'env' | 'none'>(
+    () => resolveEffectiveApiKey().source
+  );
   const [matrixTab, setMatrixTab] =
     useState<Exclude<ResearchType, 'auto'>>('case_study');
+
+  const refreshApiKeyStatus = () => {
+    setApiKeySource(resolveEffectiveApiKey().source);
+  };
 
   const openPedomanModal = (mode: GuidelinesDrawerMode) => {
     setDrawerMode(mode);
@@ -214,82 +228,38 @@ export default function App() {
   const handleStartReview = async () => {
     if (!extracted || !originalBuffer) return;
 
+    const { apiKey } = resolveEffectiveApiKey();
+    if (!apiKey) {
+      setErrorMsg(
+        'Gemini API Key belum diatur. Silakan masukkan API Key Anda pada dialog Pengaturan (ikon gerigi di sudut kanan atas) agar review berjalan langsung dari browser.'
+      );
+      setApiKeyModalOpen(true);
+      return;
+    }
+
     setErrorMsg(null);
     setIsProcessing(true);
     setIsRetryingBusy(false);
     setProcessStage(
       modelMode === 'gemini-2.5-pro'
-        ? 'Mengaudit naskah dengan Mode Mendalam (Gemini 2.5 Pro)...'
-        : 'Mengaudit naskah dengan Mode Cepat & Stabil (Gemini 2.5 Flash)...'
+        ? 'Mengirim naskah langsung dari browser ke Mode Mendalam (Gemini 2.5 Pro)...'
+        : 'Mengirim naskah langsung dari browser ke Mode Cepat & Stabil (Gemini 2.5 Flash)...'
     );
 
     try {
-      const response = await fetch('/api/review', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/x-ndjson',
+      const rawReview = await runClientSideGeminiReview({
+        apiKey,
+        fileName: extracted.fileName,
+        documentType,
+        researchType,
+        modelPreference: modelMode,
+        formatMetadata: extracted.formatMetadata,
+        paragraphs: extracted.paragraphs,
+        onStatus: (status) => {
+          setProcessStage(status.message);
+          setIsRetryingBusy(status.isBusy);
         },
-        body: JSON.stringify({
-          fileName: extracted.fileName,
-          documentType,
-          researchType,
-          modelPreference: modelMode,
-          formatMetadata: extracted.formatMetadata,
-          paragraphs: extracted.paragraphs,
-        }),
       });
-
-      const contentType = response.headers.get('content-type') || '';
-      let rawReview: ReviewResponse | null = null;
-
-      if (contentType.includes('application/x-ndjson') && response.body) {
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        const processLine = (line: string) => {
-          const trimmed = line.trim();
-          if (!trimmed) return;
-          const evt = JSON.parse(trimmed) as
-            | { type: 'status'; isBusy?: boolean; message: string }
-            | { type: 'result'; data: ReviewResponse }
-            | { type: 'error'; error: string };
-
-          if (evt.type === 'status') {
-            setProcessStage(evt.message);
-            setIsRetryingBusy(Boolean(evt.isBusy));
-          } else if (evt.type === 'error') {
-            throw new Error(evt.error || 'Server gagal memproses review naskah.');
-          } else if (evt.type === 'result') {
-            rawReview = evt.data;
-          }
-        };
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? '';
-          for (const line of lines) {
-            processLine(line);
-          }
-        }
-        if (buffer.trim()) {
-          processLine(buffer);
-        }
-      } else {
-        const payload = await response.json();
-        if (!response.ok) {
-          throw new Error(payload.error || 'Server gagal memproses review naskah.');
-        }
-        rawReview = payload as ReviewResponse;
-      }
-
-      if (!rawReview) {
-        throw new Error('Respons hasil review dari server tidak lengkap.');
-      }
 
       const pageMap = buildParagraphPageMap(extracted);
 
@@ -508,8 +478,25 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Settings Gear + Primary Action */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setApiKeyModalOpen(true)}
+              title="Pengaturan Gemini API Key"
+              aria-label="Pengaturan Gemini API Key"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                apiKeySource === 'none'
+                  ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Settings className="h-4 w-4" />
+              <span className="hidden sm:inline">
+                {apiKeySource === 'none' ? 'Atur API Key' : 'API Key'}
+              </span>
+            </button>
+
             {reviewResult ? (
               <button
                 type="button"
@@ -566,9 +553,24 @@ export default function App() {
             className="bg-red-50 border border-red-200 rounded-xl p-4 flex items-start gap-3 text-sm text-red-800"
           >
             <AlertCircle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
-            <div className="space-y-1">
+            <div className="space-y-2 min-w-0 flex-1">
               <p className="font-semibold">Proses Review Tidak Dapat Dilanjutkan</p>
-              <p>{errorMsg}</p>
+              <p className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-red-900 bg-white/70 border border-red-200 rounded-lg p-3">
+                {errorMsg}
+              </p>
+              {apiKeySource === 'none' ||
+              errorMsg.toLowerCase().includes('api key') ||
+              errorMsg.includes('403') ||
+              errorMsg.includes('400') ? (
+                <button
+                  type="button"
+                  onClick={() => setApiKeyModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-900 bg-white border border-red-300 rounded-lg hover:bg-red-100 transition-colors cursor-pointer"
+                >
+                  <Settings className="h-3.5 w-3.5" />
+                  <span>Buka Pengaturan Gemini API Key</span>
+                </button>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -1043,6 +1045,12 @@ export default function App() {
         mode={drawerMode}
         onChangeMode={setDrawerMode}
         onClose={() => setDrawerOpen(false)}
+      />
+
+      <ApiKeyModal
+        open={apiKeyModalOpen}
+        onClose={() => setApiKeyModalOpen(false)}
+        onKeyChanged={refreshApiKeyStatus}
       />
     </div>
   );
