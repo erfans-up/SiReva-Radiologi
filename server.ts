@@ -7,6 +7,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import type {
   DocumentFormatMetadata,
   DocumentType,
+  GeminiModelMode,
   ParagraphMetadata,
   ResearchType,
   ReviewResponse,
@@ -359,6 +360,77 @@ function mapResearchTypeLabel(researchType: ResearchType): string {
   }
 }
 
+const RETRY_DELAYS_SECONDS = [3, 6, 12] as const;
+
+function getErrorStatusAndMessage(err: unknown): {
+  status: number | null;
+  message: string;
+} {
+  if (!err || typeof err !== 'object') {
+    return { status: null, message: String(err ?? '') };
+  }
+  const anyErr = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    message?: unknown;
+    response?: { status?: unknown };
+  };
+  const rawStatus =
+    anyErr.status ?? anyErr.statusCode ?? anyErr.response?.status ?? anyErr.code;
+  const numStatus =
+    typeof rawStatus === 'number'
+      ? rawStatus
+      : typeof rawStatus === 'string' && /^\d{3}$/.test(rawStatus)
+      ? Number(rawStatus)
+      : null;
+  const message =
+    typeof anyErr.message === 'string' ? anyErr.message : String(err);
+  return { status: numStatus, message };
+}
+
+function isRetryableBusyError(err: unknown): boolean {
+  const { status, message } = getErrorStatusAndMessage(err);
+  if (status === 503 || status === 429) return true;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('503') ||
+    lower.includes('429') ||
+    lower.includes('high demand') ||
+    lower.includes('service unavailable') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too many requests')
+  );
+}
+
+function isFallbackEligibleError(err: unknown): boolean {
+  if (isRetryableBusyError(err)) return true;
+  const { status, message } = getErrorStatusAndMessage(err);
+  if (status === 404) return true;
+  const lower = message.toLowerCase();
+  return lower.includes('404') || lower.includes('not_found');
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('ABORTED'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('ABORTED'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -368,17 +440,36 @@ async function startServer() {
   });
 
   app.post('/api/review', async (req, res) => {
+    const wantsStream = Boolean(
+      req.headers.accept?.includes('application/x-ndjson')
+    );
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const sendEvent = (event: Record<string, unknown>) => {
+      if (!wantsStream || res.writableEnded || abortController.signal.aborted) {
+        return;
+      }
+      res.write(`${JSON.stringify(event)}\n`);
+    };
+
     try {
       const {
         fileName,
         documentType,
         researchType,
+        modelPreference,
         formatMetadata,
         paragraphs,
       } = req.body as {
         fileName: string;
         documentType: DocumentType;
         researchType: ResearchType;
+        modelPreference?: GeminiModelMode;
         formatMetadata: DocumentFormatMetadata;
         paragraphs: ParagraphMetadata[];
       };
@@ -398,6 +489,19 @@ async function startServer() {
         });
         return;
       }
+
+      if (wantsStream) {
+        res.status(200);
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.flushHeaders?.();
+      }
+
+      const primaryModel: GeminiModelMode =
+        modelPreference === 'gemini-2.5-flash'
+          ? 'gemini-2.5-flash'
+          : 'gemini-2.5-pro';
 
       const nonEmptyParagraphs = paragraphs.filter(
         (p) => p.text.trim().length > 0 || p.hasDrawingOrImage
@@ -429,70 +533,154 @@ TUGAS ANDA:
 2. Susun Matriks Keselarasan (Benang Merah Penelitian) dari Judul hingga Kesimpulan.
 3. Susun daftar_komentar secara berurutan dari awal hingga akhir dokumen (berdasarkan paragraph_index menaik) mencakup Format, SPOK & Bahasa, Koherensi Paragraf, Substansi & Metodologi, dan Sitasi. Gunakan rujukan "Hal. X" di dalam kalimat dan jangan pernah menulis kode P-angka.`;
 
-      let response;
-      try {
-        response = await ai.models.generateContent({
-          model: 'gemini-2.5-pro',
-          contents: prompt,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            responseMimeType: 'application/json',
-            responseSchema: REVIEW_RESPONSE_SCHEMA,
-          },
+      const generateWithRetry = async (modelId: GeminiModelMode) => {
+        const modelLabel =
+          modelId === 'gemini-2.5-pro'
+            ? 'Mode Mendalam (Gemini 2.5 Pro)'
+            : 'Mode Cepat & Stabil (Gemini 2.5 Flash)';
+        sendEvent({
+          type: 'status',
+          isBusy: false,
+          model: modelId,
+          message: `Mengaudit naskah dengan ${modelLabel}...`,
         });
+
+        let lastError: unknown;
+        for (let attempt = 0; attempt <= RETRY_DELAYS_SECONDS.length; attempt++) {
+          if (abortController.signal.aborted) {
+            throw new Error('ABORTED');
+          }
+          try {
+            return await ai.models.generateContent({
+              model: modelId,
+              contents: prompt,
+              config: {
+                systemInstruction: SYSTEM_INSTRUCTION,
+                responseMimeType: 'application/json',
+                responseSchema: REVIEW_RESPONSE_SCHEMA,
+              },
+            });
+          } catch (err: unknown) {
+            lastError = err;
+            const hasMoreRetries = attempt < RETRY_DELAYS_SECONDS.length;
+            if (!hasMoreRetries || !isRetryableBusyError(err)) {
+              throw err;
+            }
+            const delaySec = RETRY_DELAYS_SECONDS[attempt];
+            const retryNumber = attempt + 1;
+            console.warn(
+              `Gemini ${modelId} busy (503/429). Retry ${retryNumber}/${RETRY_DELAYS_SECONDS.length} in ${delaySec}s...`
+            );
+            sendEvent({
+              type: 'status',
+              isBusy: true,
+              model: modelId,
+              attempt: retryNumber,
+              maxRetries: RETRY_DELAYS_SECONDS.length,
+              retryInSeconds: delaySec,
+              message: `Server sedang padat, mencoba menghubungkan ulang... (Percobaan ${retryNumber}/${RETRY_DELAYS_SECONDS.length}, jeda ${delaySec} detik)`,
+            });
+            await sleepAbortable(delaySec * 1000, abortController.signal);
+          }
+        }
+        throw lastError;
+      };
+
+      let response;
+      let modelUsed: GeminiModelMode = primaryModel;
+      let fallbackUsed = false;
+
+      try {
+        response = await generateWithRetry(primaryModel);
       } catch (primaryErr: unknown) {
-        const msg = primaryErr instanceof Error ? primaryErr.message : '';
-        const isTierOrQuotaIssue =
-          msg.includes('429') ||
-          msg.includes('RESOURCE_EXHAUSTED') ||
-          msg.includes('404') ||
-          msg.includes('NOT_FOUND');
-        if (!isTierOrQuotaIssue) {
+        if (
+          primaryErr instanceof Error &&
+          primaryErr.message === 'ABORTED'
+        ) {
+          return;
+        }
+        if (
+          primaryModel === 'gemini-2.5-pro' &&
+          isFallbackEligibleError(primaryErr)
+        ) {
+          console.warn(
+            'gemini-2.5-pro exhausted retries with 503/429/unavailable. Falling back to gemini-2.5-flash.'
+          );
+          sendEvent({
+            type: 'status',
+            isBusy: true,
+            model: 'gemini-2.5-flash',
+            message:
+              'Model utama (Gemini 2.5 Pro) masih padat. Mengalihkan otomatis ke Mode Cepat & Stabil (Gemini 2.5 Flash)...',
+          });
+          modelUsed = 'gemini-2.5-flash';
+          fallbackUsed = true;
+          response = await generateWithRetry('gemini-2.5-flash');
+        } else {
           throw primaryErr;
         }
-        response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            responseMimeType: 'application/json',
-            responseSchema: REVIEW_RESPONSE_SCHEMA,
-          },
-        });
       }
 
-      const rawText = (response.text ?? '').trim();
+      const rawText = (response?.text ?? '').trim();
       if (!rawText) {
         throw new Error('Model tidak mengembalikan hasil review JSON.');
       }
 
       const parsed = JSON.parse(rawText) as ReviewResponse;
-      res.json(parsed);
+      parsed.model_used = modelUsed;
+      parsed.fallback_used = fallbackUsed;
+
+      if (wantsStream) {
+        sendEvent({ type: 'result', data: parsed });
+        res.end();
+      } else {
+        res.json(parsed);
+      }
     } catch (error: unknown) {
+      if (error instanceof Error && error.message === 'ABORTED') {
+        return;
+      }
       console.error('Review API Error:', error);
-      const rawMessage =
-        error instanceof Error
-          ? error.message
-          : 'Terjadi kesalahan saat memproses review naskah.';
+      const { status, message: rawMessage } = getErrorStatusAndMessage(error);
+
+      let httpStatus = 500;
+      let userMessage =
+        rawMessage || 'Terjadi kesalahan saat memproses review naskah.';
+
       if (
+        status === 403 ||
         rawMessage.includes('403') ||
         rawMessage.includes('PERMISSION_DENIED') ||
         rawMessage.includes('API_KEY_INVALID')
       ) {
-        res.status(403).json({
-          error:
-            'API Key Gemini tidak valid atau belum memiliki izin. Periksa GEMINI_API_KEY di panel Settings > Secrets AI Studio.',
-        });
-        return;
+        httpStatus = 403;
+        userMessage =
+          'API Key Gemini tidak valid atau belum memiliki izin. Periksa GEMINI_API_KEY di panel Settings > Secrets AI Studio.';
+      } else if (
+        status === 429 ||
+        rawMessage.includes('429') ||
+        rawMessage.includes('RESOURCE_EXHAUSTED')
+      ) {
+        httpStatus = 429;
+        userMessage =
+          'Kuota API Gemini sedang padat/terlampaui (429) setelah 3 kali percobaan ulang. Silakan coba beberapa saat lagi atau pilih Mode Cepat & Stabil (Gemini 2.5 Flash).';
+      } else if (
+        status === 503 ||
+        rawMessage.includes('503') ||
+        rawMessage.toLowerCase().includes('high demand') ||
+        rawMessage.toLowerCase().includes('unavailable')
+      ) {
+        httpStatus = 503;
+        userMessage =
+          'Server AI sedang mengalami lonjakan permintaan (503) setelah percobaan ulang dan pengalihan otomatis. Silakan coba kembali beberapa saat lagi.';
       }
-      if (rawMessage.includes('429') || rawMessage.includes('RESOURCE_EXHAUSTED')) {
-        res.status(429).json({
-          error:
-            'Kuota API Gemini terlampaui (429). Silakan tunggu beberapa saat atau gunakan API key dengan billing aktif di Settings > Secrets.',
-        });
-        return;
+
+      if (wantsStream && res.headersSent) {
+        sendEvent({ type: 'error', status: httpStatus, error: userMessage });
+        res.end();
+      } else {
+        res.status(httpStatus).json({ error: userMessage });
       }
-      res.status(500).json({ error: rawMessage });
     }
   });
 

@@ -7,6 +7,8 @@ export type ResearchType =
   | 'eksperimental'
   | 'rnd';
 
+export type GeminiModelMode = 'gemini-2.5-pro' | 'gemini-2.5-flash';
+
 export type FindingCategory =
   | 'Format'
   | 'SPOK & Bahasa'
@@ -146,4 +148,6 @@ export interface ReviewResponse {
   format_audit: FormatAuditSummary;
   section_checklist: SectionChecklistItem[];
   daftar_komentar: ReviewFinding[];
+  model_used?: string;
+  fallback_used?: boolean;
 }

@@ -213,6 +213,18 @@ export function ReviewResultsView({
               <span>{review.detected_research_type}</span>
               <span aria-hidden="true">·</span>
               <span>{extracted.fileName}</span>
+              {review.model_used ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-teal-700 font-semibold">
+                    {review.model_used === 'gemini-2.5-flash'
+                      ? review.fallback_used
+                        ? 'Gemini 2.5 Flash (Fallback Otomatis)'
+                        : 'Gemini 2.5 Flash'
+                      : 'Gemini 2.5 Pro'}
+                  </span>
+                </>
+              ) : null}
             </div>
             <h2 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight text-balance">
               {review.thesis_title || extracted.fileName}

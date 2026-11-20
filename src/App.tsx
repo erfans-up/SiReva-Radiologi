@@ -24,6 +24,7 @@ import type {
   CuratedComment,
   DocumentType,
   ExtractedDocxData,
+  GeminiModelMode,
   ResearchType,
   ReviewResponse,
 } from './types/review';
@@ -148,12 +149,14 @@ export default function App() {
 
   const [documentType, setDocumentType] = useState<DocumentType>('proposal');
   const [researchType, setResearchType] = useState<ResearchType>('auto');
+  const [modelMode, setModelMode] = useState<GeminiModelMode>('gemini-2.5-pro');
   const [isDragging, setIsDragging] = useState(false);
 
   const [originalBuffer, setOriginalBuffer] = useState<ArrayBuffer | null>(null);
   const [extracted, setExtracted] = useState<ExtractedDocxData | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isRetryingBusy, setIsRetryingBusy] = useState(false);
   const [processStage, setProcessStage] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -213,31 +216,81 @@ export default function App() {
 
     setErrorMsg(null);
     setIsProcessing(true);
-    setProcessStage('1/3 Menyiapkan indeks paragraf & metadata format...');
+    setIsRetryingBusy(false);
+    setProcessStage(
+      modelMode === 'gemini-2.5-pro'
+        ? 'Mengaudit naskah dengan Mode Mendalam (Gemini 2.5 Pro)...'
+        : 'Mengaudit naskah dengan Mode Cepat & Stabil (Gemini 2.5 Flash)...'
+    );
 
     try {
-      setProcessStage(
-        '2/2 Mengaudit substansi, Lampiran 22, SPOK & menyusun komentar (Gemini)...'
-      );
-
       const response = await fetch('/api/review', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/x-ndjson',
+        },
         body: JSON.stringify({
           fileName: extracted.fileName,
           documentType,
           researchType,
+          modelPreference: modelMode,
           formatMetadata: extracted.formatMetadata,
           paragraphs: extracted.paragraphs,
         }),
       });
 
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload.error || 'Server gagal memproses review naskah.');
+      const contentType = response.headers.get('content-type') || '';
+      let rawReview: ReviewResponse | null = null;
+
+      if (contentType.includes('application/x-ndjson') && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const processLine = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          const evt = JSON.parse(trimmed) as
+            | { type: 'status'; isBusy?: boolean; message: string }
+            | { type: 'result'; data: ReviewResponse }
+            | { type: 'error'; error: string };
+
+          if (evt.type === 'status') {
+            setProcessStage(evt.message);
+            setIsRetryingBusy(Boolean(evt.isBusy));
+          } else if (evt.type === 'error') {
+            throw new Error(evt.error || 'Server gagal memproses review naskah.');
+          } else if (evt.type === 'result') {
+            rawReview = evt.data;
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const line of lines) {
+            processLine(line);
+          }
+        }
+        if (buffer.trim()) {
+          processLine(buffer);
+        }
+      } else {
+        const payload = await response.json();
+        if (!response.ok) {
+          throw new Error(payload.error || 'Server gagal memproses review naskah.');
+        }
+        rawReview = payload as ReviewResponse;
       }
 
-      const rawReview = payload as ReviewResponse;
+      if (!rawReview) {
+        throw new Error('Respons hasil review dari server tidak lengkap.');
+      }
+
       const pageMap = buildParagraphPageMap(extracted);
 
       const normalizedComments = [...(rawReview.daftar_komentar ?? [])]
@@ -315,6 +368,7 @@ export default function App() {
       setErrorMsg(msg);
     } finally {
       setIsProcessing(false);
+      setIsRetryingBusy(false);
       setProcessStage('');
     }
   };
@@ -763,6 +817,34 @@ export default function App() {
                     })}
                   </div>
                 </div>
+
+                {/* 3. Pilihan Model AI */}
+                <div className="space-y-2">
+                  <label
+                    htmlFor="model-mode-select"
+                    className="block text-sm font-bold text-slate-900"
+                  >
+                    3. Mode Analisis Model AI
+                  </label>
+                  <select
+                    id="model-mode-select"
+                    value={modelMode}
+                    onChange={(e) => setModelMode(e.target.value as GeminiModelMode)}
+                    disabled={isProcessing}
+                    className="w-full px-3.5 py-2.5 text-sm font-medium text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-teal-700 disabled:bg-slate-100 disabled:text-slate-500"
+                  >
+                    <option value="gemini-2.5-pro">
+                      Mode Mendalam (Gemini 2.5 Pro)
+                    </option>
+                    <option value="gemini-2.5-flash">
+                      Mode Cepat &amp; Stabil (Gemini 2.5 Flash)
+                    </option>
+                  </select>
+                  <p className="text-xs text-slate-500">
+                    Dilengkapi auto-retry (3×) dan fallback otomatis ke Gemini 2.5 Flash
+                    jika server padat.
+                  </p>
+                </div>
               </div>
 
               <div className="pt-2 space-y-3">
@@ -775,7 +857,11 @@ export default function App() {
                   {isProcessing ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>Sedang Mengaudit Naskah...</span>
+                      <span>
+                        {isRetryingBusy
+                          ? 'Menghubungkan Ulang...'
+                          : 'Sedang Mengaudit Naskah...'}
+                      </span>
                     </>
                   ) : (
                     <span>Mulai Review Otomatis</span>
@@ -783,12 +869,22 @@ export default function App() {
                 </button>
 
                 {isProcessing && processStage ? (
-                  <p className="text-xs text-center font-medium text-teal-800">
-                    {processStage}
-                  </p>
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`rounded-lg px-3.5 py-2.5 text-xs font-medium flex items-start gap-2 border ${
+                      isRetryingBusy
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : 'bg-teal-50/70 border-teal-200 text-teal-900'
+                    }`}
+                  >
+                    <Loader2 className="h-4 w-4 animate-spin shrink-0 mt-0.5" />
+                    <span>{processStage}</span>
+                  </div>
                 ) : (
                   <p className="text-xs text-center text-slate-500">
-                    Hasil berupa ringkasan revisi &amp; file .docx berbalon komentar Word.
+                    Hasil berupa evaluasi Lampiran 22, kurasi komentar &amp; file .docx
+                    berbalon komentar Word.
                   </p>
                 )}
               </div>
