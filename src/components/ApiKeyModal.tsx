@@ -1,26 +1,35 @@
 import { useEffect, useState } from 'react';
-import { Eye, EyeOff, KeyRound, Trash2, X } from 'lucide-react';
+import { Cpu, Eye, EyeOff, KeyRound, Trash2, X } from 'lucide-react';
 import {
   clearGeminiApiKey,
+  DEFAULT_CUSTOM_MODEL_ID,
   getEnvGeminiApiKey,
+  getStoredCustomModelId,
   getStoredGeminiApiKey,
+  getUseCustomModelDefault,
+  saveCustomModelId,
   saveGeminiApiKey,
+  setUseCustomModelDefault,
 } from '../lib/geminiReviewer';
 
 interface ApiKeyModalProps {
   open: boolean;
   onClose: () => void;
-  onKeyChanged: () => void;
+  onSettingsSaved: (opts: { customModelId: string; useCustomAsDefault: boolean }) => void;
 }
 
-export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
+export function ApiKeyModal({ open, onClose, onSettingsSaved }: ApiKeyModalProps) {
   const [inputKey, setInputKey] = useState('');
+  const [customModelInput, setCustomModelInput] = useState(DEFAULT_CUSTOM_MODEL_ID);
+  const [useCustomDefault, setUseCustomDefault] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setInputKey(getStoredGeminiApiKey());
+      setCustomModelInput(getStoredCustomModelId());
+      setUseCustomDefault(getUseCustomModelDefault());
       setShowKey(false);
       setSavedFeedback(null);
     }
@@ -33,19 +42,31 @@ export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedModel = customModelInput.trim() || DEFAULT_CUSTOM_MODEL_ID;
     saveGeminiApiKey(inputKey);
-    onKeyChanged();
+    saveCustomModelId(cleanedModel);
+    setUseCustomModelDefault(useCustomDefault);
+    setCustomModelInput(cleanedModel);
+
+    onSettingsSaved({
+      customModelId: cleanedModel,
+      useCustomAsDefault: useCustomDefault,
+    });
+
     setSavedFeedback(
       inputKey.trim()
-        ? 'Gemini API Key berhasil disimpan di browser ini (localStorage).'
-        : 'API Key tersimpan di browser telah dikosongkan.'
+        ? `Pengaturan disimpan: API Key (${inputKey.trim() ? 'localStorage' : 'env'}) & Custom Model "${cleanedModel}".`
+        : `Custom Model "${cleanedModel}" disimpan (API Key localStorage dikosongkan).`
     );
   };
 
-  const handleClear = () => {
+  const handleClearKey = () => {
     clearGeminiApiKey();
     setInputKey('');
-    onKeyChanged();
+    onSettingsSaved({
+      customModelId: customModelInput.trim() || DEFAULT_CUSTOM_MODEL_ID,
+      useCustomAsDefault: useCustomDefault,
+    });
     setSavedFeedback('API Key pada localStorage browser telah dihapus.');
   };
 
@@ -61,10 +82,10 @@ export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
         <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-slate-200">
           <div className="space-y-1 min-w-0">
             <p className="text-xs font-medium text-teal-700">
-              Eksekusi Langsung Sisi Browser (Tanpa Timeout Server)
+              Eksekusi Langsung Sisi Browser · Auto-Discovery Model
             </p>
             <h2 id="api-key-modal-title" className="text-lg font-bold text-slate-900">
-              Pengaturan Gemini API Key
+              Pengaturan Gemini API Key &amp; Model
             </h2>
           </div>
           <button
@@ -80,7 +101,7 @@ export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
         <form onSubmit={handleSave} className="p-6 space-y-5">
           <div className="text-xs text-slate-600 leading-relaxed space-y-2 bg-slate-50 border border-slate-200 rounded-lg p-3.5">
             <p>
-              <strong>Status saat ini:</strong>{' '}
+              <strong>Status API Key:</strong>{' '}
               {hasStoredKey ? (
                 <span className="text-emerald-700 font-semibold">
                   Menggunakan API Key dari browser (localStorage)
@@ -96,10 +117,10 @@ export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
               )}
             </p>
             <p>
-              Pemanggilan Gemini API dijalankan langsung dari browser menggunakan{' '}
-              <span className="font-mono">@google/genai</span> sehingga tidak terkena batas
-              timeout 10 detik pada serverless function. Gunakan perangkat pribadi atau
-              hapus key setelah selesai apabila memakai komputer bersama.
+              Pemanggilan Gemini API berjalan langsung dari browser tanpa melewati
+              serverless function, disertai <strong>Auto-Discovery</strong> otomatis ke{' '}
+              <span className="font-mono">v1beta/models</span> apabila model mengembalikan
+              error 404.
             </p>
           </div>
 
@@ -132,9 +153,42 @@ export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              Disimpan otomatis secara lokal pada <span className="font-mono">localStorage</span>{' '}
-              browser Anda dan tidak dikirim ke server pihak ketiga selain Google Gemini API.
+              Disimpan di <span className="font-mono">localStorage</span> browser Anda.
+              Hapus setelah selesai apabila memakai komputer bersama.
             </p>
+          </div>
+
+          <div className="space-y-2 pt-1 border-t border-slate-200">
+            <label
+              htmlFor="custom-model-id-input"
+              className="block text-sm font-semibold text-slate-900"
+            >
+              Custom Model ID (Opsional)
+            </label>
+            <div className="relative">
+              <Cpu className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <input
+                id="custom-model-id-input"
+                type="text"
+                value={customModelInput}
+                onChange={(e) => setCustomModelInput(e.target.value)}
+                placeholder={DEFAULT_CUSTOM_MODEL_ID}
+                autoComplete="off"
+                spellCheck={false}
+                className="w-full pl-9 pr-3 py-2.5 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-teal-700"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={useCustomDefault}
+                onChange={(e) => setUseCustomDefault(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-700 cursor-pointer"
+              />
+              <span>
+                Aktifkan Custom Model ID ini secara default pada dropdown halaman awal
+              </span>
+            </label>
           </div>
 
           {savedFeedback ? (
@@ -147,7 +201,7 @@ export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
             {hasStoredKey ? (
               <button
                 type="button"
-                onClick={handleClear}
+                onClick={handleClearKey}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-red-700 bg-white border border-slate-300 rounded-lg hover:bg-red-50 hover:border-red-200 transition-colors cursor-pointer"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -169,7 +223,7 @@ export function ApiKeyModal({ open, onClose, onKeyChanged }: ApiKeyModalProps) {
                 type="submit"
                 className="px-4 py-2.5 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors cursor-pointer"
               >
-                Simpan API Key
+                Simpan Pengaturan
               </button>
             </div>
           </div>

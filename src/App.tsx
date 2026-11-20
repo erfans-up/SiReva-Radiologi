@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import { extractDocxData, injectCommentsIntoDocx } from './lib/docxProcessor';
 import {
+  getStoredCustomModelId,
+  getUseCustomModelDefault,
   resolveEffectiveApiKey,
   runClientSideGeminiReview,
 } from './lib/geminiReviewer';
@@ -155,7 +157,12 @@ export default function App() {
 
   const [documentType, setDocumentType] = useState<DocumentType>('proposal');
   const [researchType, setResearchType] = useState<ResearchType>('auto');
-  const [modelMode, setModelMode] = useState<GeminiModelMode>('gemini-2.5-pro');
+  const [customModelId, setCustomModelId] = useState<string>(() =>
+    getStoredCustomModelId()
+  );
+  const [modelMode, setModelMode] = useState<GeminiModelMode>(() =>
+    getUseCustomModelDefault() ? 'custom' : 'gemini-3.8-pro'
+  );
   const [isDragging, setIsDragging] = useState(false);
 
   const [originalBuffer, setOriginalBuffer] = useState<ArrayBuffer | null>(null);
@@ -179,8 +186,17 @@ export default function App() {
   const [matrixTab, setMatrixTab] =
     useState<Exclude<ResearchType, 'auto'>>('case_study');
 
-  const refreshApiKeyStatus = () => {
+  const handleSettingsSaved = (opts: {
+    customModelId: string;
+    useCustomAsDefault: boolean;
+  }) => {
     setApiKeySource(resolveEffectiveApiKey().source);
+    setCustomModelId(opts.customModelId);
+    if (opts.useCustomAsDefault) {
+      setModelMode('custom');
+    } else if (modelMode === 'custom') {
+      setModelMode('gemini-3.8-pro');
+    }
   };
 
   const openPedomanModal = (mode: GuidelinesDrawerMode) => {
@@ -241,9 +257,11 @@ export default function App() {
     setIsProcessing(true);
     setIsRetryingBusy(false);
     setProcessStage(
-      modelMode === 'gemini-2.5-pro'
-        ? 'Mengirim naskah langsung dari browser ke Mode Mendalam (Gemini 2.5 Pro)...'
-        : 'Mengirim naskah langsung dari browser ke Mode Cepat & Stabil (Gemini 2.5 Flash)...'
+      modelMode === 'gemini-3.8-pro'
+        ? 'Mengirim naskah langsung dari browser ke Mode Mendalam (gemini-3.8-pro)...'
+        : modelMode === 'gemini-3.8-flash'
+        ? 'Mengirim naskah langsung dari browser ke Mode Cepat & Stabil (gemini-3.8-flash)...'
+        : `Mengirim naskah langsung dari browser ke Custom Model (${customModelId})...`
     );
 
     try {
@@ -253,6 +271,7 @@ export default function App() {
         documentType,
         researchType,
         modelPreference: modelMode,
+        customModelId,
         formatMetadata: extracted.formatMetadata,
         paragraphs: extracted.paragraphs,
         onStatus: (status) => {
@@ -835,16 +854,20 @@ export default function App() {
                     disabled={isProcessing}
                     className="w-full px-3.5 py-2.5 text-sm font-medium text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-2 focus:outline-teal-700 disabled:bg-slate-100 disabled:text-slate-500"
                   >
-                    <option value="gemini-2.5-pro">
-                      Mode Mendalam (Gemini 2.5 Pro)
+                    <option value="gemini-3.8-pro">
+                      Mode Mendalam (Gemini 3.8 Pro)
                     </option>
-                    <option value="gemini-2.5-flash">
-                      Mode Cepat &amp; Stabil (Gemini 2.5 Flash)
+                    <option value="gemini-3.8-flash">
+                      Mode Cepat &amp; Stabil (Gemini 3.8 Flash)
+                    </option>
+                    <option value="custom">
+                      Custom Model ({customModelId})
                     </option>
                   </select>
                   <p className="text-xs text-slate-500">
-                    Dilengkapi auto-retry (3×) dan fallback otomatis ke Gemini 2.5 Flash
-                    jika server padat.
+                    Dilengkapi auto-retry (3×), fallback ke{' '}
+                    <span className="font-mono">gemini-3.8-flash</span>, serta{' '}
+                    <strong>Auto-Discovery</strong> model aktif jika terjadi error 404.
                   </p>
                 </div>
               </div>
@@ -1050,7 +1073,7 @@ export default function App() {
       <ApiKeyModal
         open={apiKeyModalOpen}
         onClose={() => setApiKeyModalOpen(false)}
-        onKeyChanged={refreshApiKeyStatus}
+        onSettingsSaved={handleSettingsSaved}
       />
     </div>
   );

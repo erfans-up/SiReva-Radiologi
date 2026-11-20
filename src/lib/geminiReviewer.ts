@@ -9,6 +9,13 @@ import type {
 } from '../types/review';
 
 const STORAGE_KEY = 'sireva_gemini_api_key';
+const CUSTOM_MODEL_STORAGE_KEY = 'sireva_gemini_custom_model';
+const USE_CUSTOM_MODEL_STORAGE_KEY = 'sireva_gemini_use_custom_model';
+
+export const PRO_MODEL_ID = 'gemini-3.8-pro';
+export const FLASH_MODEL_ID = 'gemini-3.8-flash';
+export const DEFAULT_CUSTOM_MODEL_ID = 'gemini-3.8-flash';
+
 const RETRY_DELAYS_SECONDS = [3, 6, 12] as const;
 
 export function getStoredGeminiApiKey(): string {
@@ -31,6 +38,44 @@ export function saveGeminiApiKey(key: string): void {
 export function clearGeminiApiKey(): void {
   try {
     localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getStoredCustomModelId(): string {
+  try {
+    const val = (localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY) || '').trim();
+    return val || DEFAULT_CUSTOM_MODEL_ID;
+  } catch {
+    return DEFAULT_CUSTOM_MODEL_ID;
+  }
+}
+
+export function saveCustomModelId(modelId: string): void {
+  try {
+    const cleaned = modelId.trim();
+    if (!cleaned) {
+      localStorage.removeItem(CUSTOM_MODEL_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(CUSTOM_MODEL_STORAGE_KEY, cleaned);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getUseCustomModelDefault(): boolean {
+  try {
+    return localStorage.getItem(USE_CUSTOM_MODEL_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setUseCustomModelDefault(enabled: boolean): void {
+  try {
+    localStorage.setItem(USE_CUSTOM_MODEL_STORAGE_KEY, enabled ? 'true' : 'false');
   } catch {
     // ignore storage errors
   }
@@ -448,6 +493,113 @@ function isFallbackEligibleError(err: unknown): boolean {
   return lower.includes('404') || lower.includes('not_found');
 }
 
+function isNotFound404Error(err: unknown): boolean {
+  const { status, rawText } = extractRawErrorDetails(err);
+  if (status === 404) return true;
+  const lower = rawText.toLowerCase();
+  return (
+    lower.includes('404') ||
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('is not found for api version')
+  );
+}
+
+function parseGeminiVersionScore(id: string): number {
+  const m = id.match(/gemini-(\d+(?:\.\d+)?)/i);
+  if (!m) return 0;
+  return Number.parseFloat(m[1]) || 0;
+}
+
+function isSuitableReviewModel(id: string): boolean {
+  const lower = id.toLowerCase();
+  if (!lower.startsWith('gemini')) return false;
+  const blocked = [
+    'embedding',
+    'imagen',
+    'veo',
+    'tts',
+    'transcribe',
+    'live',
+    'audio',
+    'image',
+    'lyria',
+    'robotics',
+    'computer-use',
+    'aqa',
+    'bisect',
+  ];
+  return !blocked.some((kw) => lower.includes(kw));
+}
+
+async function discoverAvailableGeminiModel(
+  apiKey: string,
+  preferTier: 'pro' | 'flash',
+  triedModels: Set<string>
+): Promise<{ modelId: string; availableList: string[] } | null> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+    apiKey
+  )}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(
+      `Gagal mengambil daftar model aktif (Auto-Discovery). Status HTTP: ${res.status} ${res.statusText} | Respons mentah: ${errText}`
+    );
+  }
+
+  const data = (await res.json()) as {
+    models?: Array<{
+      name?: string;
+      supportedGenerationMethods?: string[];
+    }>;
+  };
+
+  const candidates = (data.models ?? [])
+    .filter(
+      (m) =>
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes('generateContent')
+    )
+    .map((m) => (m.name ?? '').replace(/^models\//, '').trim())
+    .filter((id) => id.length > 0 && isSuitableReviewModel(id));
+
+  const untried = candidates.filter((id) => !triedModels.has(id));
+  if (untried.length === 0) {
+    return null;
+  }
+
+  const scoreModel = (id: string): number => {
+    const lower = id.toLowerCase();
+    const version = parseGeminiVersionScore(lower);
+    let score = version * 100;
+
+    const isProTier =
+      lower.includes('pro') || lower.includes('neon') || lower.includes('carbon');
+    const isFlashTier =
+      (lower.includes('flash') && !lower.includes('lite')) ||
+      lower.includes('hydrogen');
+    const isLite = lower.includes('lite');
+
+    if (preferTier === 'pro') {
+      if (isProTier) score += 50;
+      else if (isFlashTier) score += 25;
+      else if (!isLite) score += 10;
+    } else {
+      if (isFlashTier) score += 50;
+      else if (isProTier) score += 25;
+      else if (!isLite) score += 10;
+    }
+
+    if (!lower.includes('exp') && !lower.includes('preview')) score += 5;
+    if (lower.endsWith('-latest')) score += 2;
+    return score;
+  };
+
+  untried.sort((a, b) => scoreModel(b) - scoreModel(a));
+  return { modelId: untried[0], availableList: untried };
+}
+
 function stripMarkdownJsonFences(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith('```')) {
@@ -474,6 +626,7 @@ export async function runClientSideGeminiReview(params: {
   documentType: DocumentType;
   researchType: ResearchType;
   modelPreference: GeminiModelMode;
+  customModelId?: string;
   formatMetadata: DocumentFormatMetadata;
   paragraphs: ParagraphMetadata[];
   onStatus?: (status: ClientReviewStatus) => void;
@@ -484,6 +637,7 @@ export async function runClientSideGeminiReview(params: {
     documentType,
     researchType,
     modelPreference,
+    customModelId,
     formatMetadata,
     paragraphs,
     onStatus,
@@ -531,15 +685,30 @@ TUGAS ANDA:
 
   const ai = new GoogleGenAI({ apiKey: cleanedKey });
 
-  const generateWithRetry = async (modelId: GeminiModelMode) => {
-    const modelLabel =
-      modelId === 'gemini-2.5-pro'
-        ? 'Mode Mendalam (Gemini 2.5 Pro)'
-        : 'Mode Cepat & Stabil (Gemini 2.5 Flash)';
+  const initialModel =
+    modelPreference === 'custom'
+      ? (customModelId || '').trim() || FLASH_MODEL_ID
+      : modelPreference === 'gemini-3.8-flash'
+      ? FLASH_MODEL_ID
+      : PRO_MODEL_ID;
 
+  const preferTier: 'pro' | 'flash' = initialModel.toLowerCase().includes('flash')
+    ? 'flash'
+    : 'pro';
+
+  const describeModel = (modelId: string) => {
+    if (modelId === PRO_MODEL_ID) return `Mode Mendalam (${PRO_MODEL_ID})`;
+    if (modelId === FLASH_MODEL_ID) return `Mode Cepat & Stabil (${FLASH_MODEL_ID})`;
+    return modelId;
+  };
+
+  const triedModels = new Set<string>();
+
+  const generateWithRetry = async (modelId: string) => {
+    triedModels.add(modelId);
     onStatus?.({
       isBusy: false,
-      message: `Mengirim naskah langsung dari browser ke ${modelLabel}...`,
+      message: `Mengirim naskah langsung dari browser ke ${describeModel(modelId)}...`,
     });
 
     let lastError: unknown;
@@ -573,35 +742,90 @@ TUGAS ANDA:
   };
 
   let response;
-  let modelUsed: GeminiModelMode = modelPreference;
+  let modelUsed = initialModel;
   let fallbackUsed = false;
 
   try {
-    response = await generateWithRetry(modelPreference);
+    response = await generateWithRetry(initialModel);
   } catch (primaryErr: unknown) {
-    if (
-      modelPreference === 'gemini-2.5-pro' &&
-      isFallbackEligibleError(primaryErr)
-    ) {
+    // Path 1: HTTP 404 -> Auto-Discovery via v1beta/models
+    if (isNotFound404Error(primaryErr)) {
       onStatus?.({
         isBusy: true,
-        message:
-          'Model utama (Gemini 2.5 Pro) masih padat setelah 3 percobaan. Mengalihkan otomatis ke Mode Cepat & Stabil (Gemini 2.5 Flash)...',
+        message: `Model ${initialModel} mengembalikan HTTP 404. Menjalankan Auto-Discovery model aktif dari API Key...`,
       });
-      modelUsed = 'gemini-2.5-flash';
+      try {
+        const discovered = await discoverAvailableGeminiModel(
+          cleanedKey,
+          preferTier,
+          triedModels
+        );
+        if (!discovered) {
+          const { status, rawText } = extractRawErrorDetails(primaryErr);
+          throw new Error(
+            `Model ${initialModel} tidak ditemukan (404) dan tidak ada model generateContent alternatif yang tersedia pada API Key ini. Status HTTP: ${status ?? 404} | Detail respons mentah: ${rawText}`
+          );
+        }
+        onStatus?.({
+          isBusy: true,
+          message: `Auto-Discovery menemukan model aktif "${discovered.modelId}". Mengulang proses review secara otomatis...`,
+        });
+        modelUsed = discovered.modelId;
+        fallbackUsed = true;
+        response = await generateWithRetry(discovered.modelId);
+      } catch (discoveryErr: unknown) {
+        const { status, rawText } = extractRawErrorDetails(discoveryErr);
+        throw new Error(
+          `Gagal menjalankan review setelah Auto-Discovery model (model awal: ${initialModel}). Status HTTP: ${status ?? 'Tidak diketahui'} | Detail respons mentah: ${rawText}`
+        );
+      }
+    } else if (
+      initialModel === PRO_MODEL_ID &&
+      isFallbackEligibleError(primaryErr)
+    ) {
+      // Path 2: 503/429 exhausted on Pro -> fallback to Flash (with 404 Auto-Discovery backup)
+      onStatus?.({
+        isBusy: true,
+        message: `Model utama (${PRO_MODEL_ID}) masih padat setelah 3 percobaan. Mengalihkan otomatis ke ${FLASH_MODEL_ID}...`,
+      });
+      modelUsed = FLASH_MODEL_ID;
       fallbackUsed = true;
       try {
-        response = await generateWithRetry('gemini-2.5-flash');
+        response = await generateWithRetry(FLASH_MODEL_ID);
       } catch (fallbackErr: unknown) {
-        const { status, rawText } = extractRawErrorDetails(fallbackErr);
-        throw new Error(
-          `Gagal memanggil Gemini API (termasuk fallback ke gemini-2.5-flash). Status HTTP: ${status ?? 'Tidak diketahui'} | Detail respons mentah: ${rawText}`
-        );
+        if (isNotFound404Error(fallbackErr)) {
+          onStatus?.({
+            isBusy: true,
+            message: `Model ${FLASH_MODEL_ID} mengembalikan HTTP 404. Menjalankan Auto-Discovery model aktif dari API Key...`,
+          });
+          const discovered = await discoverAvailableGeminiModel(
+            cleanedKey,
+            'flash',
+            triedModels
+          );
+          if (!discovered) {
+            const { status, rawText } = extractRawErrorDetails(fallbackErr);
+            throw new Error(
+              `Model fallback ${FLASH_MODEL_ID} tidak ditemukan (404) dan Auto-Discovery tidak menemukan model alternatif. Status HTTP: ${status ?? 404} | Detail respons mentah: ${rawText}`
+            );
+          }
+          onStatus?.({
+            isBusy: true,
+            message: `Auto-Discovery menemukan model aktif "${discovered.modelId}". Mengulang proses review secara otomatis...`,
+          });
+          modelUsed = discovered.modelId;
+          response = await generateWithRetry(discovered.modelId);
+        } else {
+          const { status, rawText } = extractRawErrorDetails(fallbackErr);
+          throw new Error(
+            `Gagal memanggil Gemini API (termasuk fallback ke ${FLASH_MODEL_ID}). Status HTTP: ${status ?? 'Tidak diketahui'} | Detail respons mentah: ${rawText}`
+          );
+        }
       }
     } else {
       const { status, rawText } = extractRawErrorDetails(primaryErr);
       throw new Error(
-        `Gagal memanggil Gemini API (${modelPreference}). Status HTTP: ${status ?? 'Tidak diketahui'} | Detail respons mentah: ${rawText}`
+        `Gagal memanggil Gemini API (${initialModel}). Status HTTP: ${status ?? 'Tidak diketahui'} | Detail respons mentah: ${rawText}`
       );
     }
   }

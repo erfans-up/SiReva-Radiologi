@@ -7,7 +7,7 @@ export type ResearchType =
   | 'eksperimental'
   | 'rnd';
 
-export type GeminiModelMode = 'gemini-2.5-pro' | 'gemini-2.5-flash';
+export type GeminiModelMode = 'gemini-3.8-pro' | 'gemini-3.8-flash' | 'custom';
 
 export type FindingCategory =
   | 'Format'

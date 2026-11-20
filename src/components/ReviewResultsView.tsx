@@ -216,12 +216,9 @@ export function ReviewResultsView({
               {review.model_used ? (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-teal-700 font-semibold">
-                    {review.model_used === 'gemini-2.5-flash'
-                      ? review.fallback_used
-                        ? 'Gemini 2.5 Flash (Fallback Otomatis)'
-                        : 'Gemini 2.5 Flash'
-                      : 'Gemini 2.5 Pro'}
+                  <span className="text-teal-700 font-semibold font-mono">
+                    {review.model_used}
+                    {review.fallback_used ? ' (Auto-Fallback / Discovery)' : ''}
                   </span>
                 </>
               ) : null}

@@ -498,10 +498,10 @@ async function startServer() {
         res.flushHeaders?.();
       }
 
-      const primaryModel: GeminiModelMode =
-        modelPreference === 'gemini-2.5-flash'
-          ? 'gemini-2.5-flash'
-          : 'gemini-2.5-pro';
+      const primaryModel =
+        modelPreference === 'gemini-3.8-flash'
+          ? 'gemini-3.8-flash'
+          : 'gemini-3.8-pro';
 
       const nonEmptyParagraphs = paragraphs.filter(
         (p) => p.text.trim().length > 0 || p.hasDrawingOrImage
@@ -533,11 +533,11 @@ TUGAS ANDA:
 2. Susun Matriks Keselarasan (Benang Merah Penelitian) dari Judul hingga Kesimpulan.
 3. Susun daftar_komentar secara berurutan dari awal hingga akhir dokumen (berdasarkan paragraph_index menaik) mencakup Format, SPOK & Bahasa, Koherensi Paragraf, Substansi & Metodologi, dan Sitasi. Gunakan rujukan "Hal. X" di dalam kalimat dan jangan pernah menulis kode P-angka.`;
 
-      const generateWithRetry = async (modelId: GeminiModelMode) => {
+      const generateWithRetry = async (modelId: 'gemini-3.8-pro' | 'gemini-3.8-flash') => {
         const modelLabel =
-          modelId === 'gemini-2.5-pro'
-            ? 'Mode Mendalam (Gemini 2.5 Pro)'
-            : 'Mode Cepat & Stabil (Gemini 2.5 Flash)';
+          modelId === 'gemini-3.8-pro'
+            ? 'Mode Mendalam (Gemini 3.8 Pro)'
+            : 'Mode Cepat & Stabil (Gemini 3.8 Flash)';
         sendEvent({
           type: 'status',
           isBusy: false,
@@ -587,7 +587,7 @@ TUGAS ANDA:
       };
 
       let response;
-      let modelUsed: GeminiModelMode = primaryModel;
+      let modelUsed = primaryModel;
       let fallbackUsed = false;
 
       try {
@@ -600,22 +600,22 @@ TUGAS ANDA:
           return;
         }
         if (
-          primaryModel === 'gemini-2.5-pro' &&
+          primaryModel === 'gemini-3.8-pro' &&
           isFallbackEligibleError(primaryErr)
         ) {
           console.warn(
-            'gemini-2.5-pro exhausted retries with 503/429/unavailable. Falling back to gemini-2.5-flash.'
+            'gemini-3.8-pro exhausted retries with 503/429/unavailable. Falling back to gemini-3.8-flash.'
           );
           sendEvent({
             type: 'status',
             isBusy: true,
-            model: 'gemini-2.5-flash',
+            model: 'gemini-3.8-flash',
             message:
-              'Model utama (Gemini 2.5 Pro) masih padat. Mengalihkan otomatis ke Mode Cepat & Stabil (Gemini 2.5 Flash)...',
+              'Model utama (Gemini 3.8 Pro) masih padat. Mengalihkan otomatis ke Mode Cepat & Stabil (Gemini 3.8 Flash)...',
           });
-          modelUsed = 'gemini-2.5-flash';
+          modelUsed = 'gemini-3.8-flash';
           fallbackUsed = true;
-          response = await generateWithRetry('gemini-2.5-flash');
+          response = await generateWithRetry('gemini-3.8-flash');
         } else {
           throw primaryErr;
         }
@@ -663,7 +663,7 @@ TUGAS ANDA:
       ) {
         httpStatus = 429;
         userMessage =
-          'Kuota API Gemini sedang padat/terlampaui (429) setelah 3 kali percobaan ulang. Silakan coba beberapa saat lagi atau pilih Mode Cepat & Stabil (Gemini 2.5 Flash).';
+          'Kuota API Gemini sedang padat/terlampaui (429) setelah 3 kali percobaan ulang. Silakan coba beberapa saat lagi atau pilih Mode Cepat & Stabil (Gemini 3.8 Flash).';
       } else if (
         status === 503 ||
         rawMessage.includes('503') ||
